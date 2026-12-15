@@ -18,3 +18,7 @@ Une sortie HDMI ou DisplayPort disponible est sélectionnable comme n’importe 
 La lecture utilise l’API officielle Windows [MMDevice](https://learn.microsoft.com/fr-fr/windows/win32/api/mmdeviceapi/nf-mmdeviceapi-immdeviceenumerator-getdefaultaudioendpoint). L’écriture s’appuie sur l’interface COM non documentée IPolicyConfig, susceptible de changer dans une future version de Windows. Pour une intégration dans un lanceur, appeler l’exécutable plutôt que recopier la couche COM.
 
 `cargo test --locked` teste le format des profils et la sélection locale, sans toucher aux réglages Windows.
+
+## Validation GitHub
+
+Pour chaque pull request (PR), GitHub exécute les tests Rust et compile le projet sous Windows sans modifier les réglages audio de la machine.
