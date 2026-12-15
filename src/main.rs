@@ -1,0 +1,319 @@
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::BTreeMap,
+    env, fs,
+    io::{self, Write},
+    path::PathBuf,
+};
+use windows::{
+    Win32::{
+        Devices::FunctionDiscovery::PKEY_Device_FriendlyName,
+        Media::Audio::{
+            DEVICE_STATE_ACTIVE, EDataFlow, ERole, IMMDeviceEnumerator, MMDeviceEnumerator,
+            eCapture, eCommunications, eConsole, eMultimedia, eRender,
+        },
+        System::Com::{
+            CLSCTX_ALL, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance,
+            CoInitializeEx, CoTaskMemFree, CoUninitialize, STGM_READ,
+            StructuredStorage::{PropVariantClear, PropVariantToStringAlloc},
+        },
+    },
+    core::{GUID, HRESULT, IUnknown, Interface, PCWSTR},
+};
+type Err = Box<dyn std::error::Error>;
+type Result<T> = std::result::Result<T, Err>;
+
+#[repr(transparent)]
+#[derive(Clone, PartialEq, Eq)]
+struct WindowsPolicy(IUnknown);
+#[repr(C)]
+struct PolicyVtbl {
+    base: windows::core::IUnknown_Vtbl,
+    // The Windows 10/11 IPolicyConfig slots preceding SetDefaultEndpoint.
+    _other_methods: [usize; 10],
+    set_default: unsafe extern "system" fn(*mut std::ffi::c_void, PCWSTR, ERole) -> HRESULT,
+}
+unsafe impl Interface for WindowsPolicy {
+    type Vtable = PolicyVtbl;
+    const IID: GUID = GUID::from_u128(0xf8679f50_850a_41cf_9c72_430f290290c8);
+}
+const POLICY_CLASS: GUID = GUID::from_u128(0x870af99c_171d_4f9e_af0d_e63df40c2bc9);
+const ROLES: [ERole; 3] = [eConsole, eMultimedia, eCommunications];
+struct Com;
+impl Com {
+    fn init() -> Result<Self> {
+        unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()? };
+        Ok(Self)
+    }
+}
+impl Drop for Com {
+    fn drop(&mut self) {
+        unsafe { CoUninitialize() }
+    }
+}
+#[derive(Clone, Debug)]
+struct Endpoint {
+    id: String,
+    name: String,
+}
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+struct Profile {
+    output: String,
+    input: String,
+}
+
+fn path() -> Result<PathBuf> {
+    Ok(
+        PathBuf::from(env::var_os("LOCALAPPDATA").ok_or("LOCALAPPDATA introuvable")?)
+            .join("Audio-Profils")
+            .join("profiles.json"),
+    )
+}
+fn profiles() -> Result<BTreeMap<String, Profile>> {
+    match fs::read(path()?) {
+        Ok(data) => Ok(serde_json::from_slice(&data)?),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(BTreeMap::new()),
+        Err(e) => Err(e.into()),
+    }
+}
+fn store(data: &BTreeMap<String, Profile>) -> Result<()> {
+    let path = path()?;
+    fs::create_dir_all(
+        path.parent()
+            .ok_or("Dossier de configuration introuvable")?,
+    )?;
+    let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
+    fs::write(&tmp, serde_json::to_vec_pretty(data)?)?;
+    if let Err(e) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(tmp);
+        return Err(e.into());
+    }
+    Ok(())
+}
+fn endpoint_id(dev: &windows::Win32::Media::Audio::IMMDevice) -> Result<String> {
+    unsafe {
+        let id = dev.GetId()?;
+        let text = id.to_string();
+        CoTaskMemFree(Some(id.0.cast()));
+        Ok(text?)
+    }
+}
+fn endpoints(devices: &IMMDeviceEnumerator, flow: EDataFlow) -> Result<Vec<Endpoint>> {
+    unsafe {
+        let list = devices.EnumAudioEndpoints(flow, DEVICE_STATE_ACTIVE)?;
+        let mut out = Vec::new();
+        for index in 0..list.GetCount()? {
+            let dev = list.Item(index)?;
+            let id = endpoint_id(&dev)?;
+            let name = (|| -> windows::core::Result<String> {
+                let store = dev.OpenPropertyStore(STGM_READ)?;
+                let mut value = store.GetValue(&PKEY_Device_FriendlyName)?;
+                let ptr = PropVariantToStringAlloc(&value);
+                let _ = PropVariantClear(&mut value);
+                let ptr = ptr?;
+                let name = ptr.to_string();
+                CoTaskMemFree(Some(ptr.0.cast()));
+                Ok(name?)
+            })()
+            .unwrap_or_else(|_| id.clone());
+            out.push(Endpoint { id, name });
+        }
+        out.sort_by(|a, b| a.name.cmp(&b.name).then(a.id.cmp(&b.id)));
+        Ok(out)
+    }
+}
+fn choose(items: &[Endpoint], id: &str) -> Result<Endpoint> {
+    items
+        .iter()
+        .find(|e| e.id == id)
+        .cloned()
+        .ok_or("Le périphérique du profil n’est pas connecté. Rien n’a été changé.".into())
+}
+fn set(policy: &WindowsPolicy, id: &str, role: ERole) -> Result<()> {
+    let wide = id.encode_utf16().chain([0]).collect::<Vec<_>>();
+    unsafe { (policy.vtable().set_default)(policy.as_raw(), PCWSTR(wide.as_ptr()), role).ok()? };
+    Ok(())
+}
+fn apply(devices: &IMMDeviceEnumerator, output: &Endpoint, input: &Endpoint) -> Result<()> {
+    let mut changes = Vec::new();
+    for (flow, id) in [(eRender, &output.id), (eCapture, &input.id)] {
+        for role in ROLES {
+            let dev = unsafe { devices.GetDefaultAudioEndpoint(flow, role)? };
+            let old = endpoint_id(&dev)?;
+            if old != *id {
+                changes.push((flow, role, old, id));
+            }
+        }
+    }
+    if changes.is_empty() {
+        return Ok(());
+    }
+    let policy: WindowsPolicy = unsafe { CoCreateInstance(&POLICY_CLASS, None, CLSCTX_ALL)? };
+    let rollback = |end| {
+        let mut errors = 0;
+        for (_, role, old, _) in changes[..end].iter().rev() {
+            if set(&policy, old, *role).is_err() {
+                errors += 1
+            }
+        }
+        errors
+    };
+    for (i, (flow, role, _, id)) in changes.iter().enumerate() {
+        let outcome = set(&policy, id, *role).and_then(|_| {
+            let dev = unsafe { devices.GetDefaultAudioEndpoint(*flow, *role)? };
+            if endpoint_id(&dev)? == **id {
+                Ok(())
+            } else {
+                Err("Windows n’a pas confirmé le changement".into())
+            }
+        });
+        if let Err(error) = outcome {
+            let errors = rollback(i + 1);
+            return Err(format!(
+                "Changement interrompu : {error}. Échecs de restauration : {errors}."
+            )
+            .into());
+        }
+    }
+    Ok(())
+}
+fn print_devices(label: &str, items: &[Endpoint]) {
+    println!("{label} :");
+    for (i, item) in items.iter().enumerate() {
+        println!("  {}. {}", i + 1, item.name)
+    }
+}
+fn line(prompt: &str) -> Result<String> {
+    print!("{prompt} ");
+    io::stdout().flush()?;
+    let mut value = String::new();
+    if io::stdin().read_line(&mut value)? == 0 {
+        return Err("Saisie terminée".into());
+    }
+    Ok(value.trim().to_owned())
+}
+fn index(items: &[Endpoint], value: &str) -> Result<String> {
+    let number: usize = value.parse()?;
+    let i = number.checked_sub(1).ok_or("Numéro inconnu")?;
+    Ok(items.get(i).ok_or("Numéro inconnu")?.id.clone())
+}
+fn valid_name(name: &str) -> bool {
+    !name.is_empty() && name.len() <= 80 && !name.chars().any(char::is_control)
+}
+fn run() -> Result<()> {
+    let args: Vec<String> = env::args().skip(1).collect();
+    if matches!(args.first().map(String::as_str), Some("--help" | "-h")) {
+        println!(
+            "audio-profils [devices | profiles | apply NOM | preview NOM]\nSans argument : menu interactif."
+        );
+        return Ok(());
+    }
+    let _com = Com::init()?;
+    let devices: IMMDeviceEnumerator =
+        unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_INPROC_SERVER)? };
+    let outputs = endpoints(&devices, eRender)?;
+    let inputs = endpoints(&devices, eCapture)?;
+    let mut data = profiles()?;
+    let show = || {
+        print_devices("Sorties", &outputs);
+        print_devices("Entrées", &inputs);
+    };
+    let use_profile = |name: &str, data: &BTreeMap<String, Profile>, write: bool| -> Result<()> {
+        let profile = data.get(name).ok_or("Profil introuvable")?;
+        let output = choose(&outputs, &profile.output)?;
+        let input = choose(&inputs, &profile.input)?;
+        if write {
+            apply(&devices, &output, &input)?;
+        }
+        println!(
+            "{} : sortie = {} ; entrée = {}",
+            if write { "Appliqué" } else { "Aperçu" },
+            output.name,
+            input.name
+        );
+        Ok(())
+    };
+    match args.as_slice() {
+        [] => {
+            println!("Audio Profils");
+            for (i, name) in data.keys().enumerate() {
+                println!("{}. {name}", i + 1)
+            }
+            println!("n. Nouveau profil   q. Quitter");
+            match line("Choix :")?.as_str() {
+                "q" | "" => {}
+                "n" => {
+                    let name = line("Nom :")?;
+                    if !valid_name(&name) || data.contains_key(&name) {
+                        return Err("Nom invalide ou déjà utilisé".into());
+                    }
+                    show();
+                    let output = index(&outputs, &line("Numéro de sortie :")?)?;
+                    let input = index(&inputs, &line("Numéro d’entrée :")?)?;
+                    data.insert(name, Profile { output, input });
+                    store(&data)?;
+                    println!("Profil enregistré. Les périphériques n’ont pas été modifiés.");
+                }
+                value => {
+                    let num: usize = value.parse()?;
+                    let name = data
+                        .keys()
+                        .nth(num.checked_sub(1).ok_or("Numéro inconnu")?)
+                        .ok_or("Numéro inconnu")?;
+                    use_profile(name, &data, true)?;
+                }
+            }
+        }
+        [cmd] if cmd == "devices" => show(),
+        [cmd] if cmd == "profiles" => {
+            for name in data.keys() {
+                println!("{name}")
+            }
+        }
+        [cmd, name] if cmd == "apply" || cmd == "preview" => {
+            use_profile(name, &data, cmd == "apply")?
+        }
+        _ => return Err("Arguments inconnus. Utilise --help.".into()),
+    }
+    Ok(())
+}
+fn main() {
+    if let Err(e) = run() {
+        eprintln!("{e}");
+        std::process::exit(1);
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn exact_ids_and_selection() {
+        let a = Endpoint {
+            id: "123".into(),
+            name: "Monitor".into(),
+        };
+        let b = Endpoint {
+            id: "456".into(),
+            name: "Monitor".into(),
+        };
+        assert_eq!(choose(&[a.clone(), b.clone()], "456").unwrap().id, "456");
+        assert!(choose(std::slice::from_ref(&a), "12").is_err());
+        assert_eq!(index(&[a, b], "1").unwrap(), "123");
+        assert!(index(&[], "0").is_err());
+    }
+    #[test]
+    fn profile_roundtrip_and_names() {
+        let p = Profile {
+            output: "one".into(),
+            input: "two".into(),
+        };
+        assert_eq!(
+            p,
+            serde_json::from_str(&serde_json::to_string(&p).unwrap()).unwrap()
+        );
+        assert!(!valid_name(""));
+        assert!(!valid_name("One\nTwo"));
+        assert!(valid_name("Écran"));
+    }
+}
