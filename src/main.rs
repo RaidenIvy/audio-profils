@@ -1,3 +1,5 @@
+mod transaction;
+
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
@@ -70,15 +72,40 @@ fn path() -> Result<PathBuf> {
             .join("profiles.json"),
     )
 }
-fn profiles() -> Result<BTreeMap<String, Profile>> {
-    match fs::read(path()?) {
+fn profiles_at(path: &std::path::Path) -> Result<BTreeMap<String, Profile>> {
+    match fs::read(path) {
         Ok(data) => Ok(serde_json::from_slice(&data)?),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(BTreeMap::new()),
         Err(e) => Err(e.into()),
     }
 }
-fn store(data: &BTreeMap<String, Profile>) -> Result<()> {
-    let path = path()?;
+fn profiles() -> Result<BTreeMap<String, Profile>> {
+    profiles_at(&path()?)
+}
+fn profile_lock(path: &std::path::Path) -> Result<fs::File> {
+    fs::create_dir_all(
+        path.parent()
+            .ok_or("Dossier de configuration introuvable")?,
+    )?;
+    let lock = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path.with_extension("lock"))?;
+    lock.lock()?;
+    Ok(lock)
+}
+fn insert_profile(path: &std::path::Path, name: String, profile: Profile) -> Result<()> {
+    let _lock = profile_lock(path)?;
+    let mut data = profiles_at(path)?;
+    if !valid_name(&name) || data.contains_key(&name) {
+        return Err("Nom invalide ou déjà utilisé".into());
+    }
+    data.insert(name, profile);
+    store_at(path, &data)
+}
+fn store_at(path: &std::path::Path, data: &BTreeMap<String, Profile>) -> Result<()> {
     fs::create_dir_all(
         path.parent()
             .ok_or("Dossier de configuration introuvable")?,
@@ -135,48 +162,53 @@ fn set(policy: &WindowsPolicy, id: &str, role: ERole) -> Result<()> {
     unsafe { (policy.vtable().set_default)(policy.as_raw(), PCWSTR(wide.as_ptr()), role).ok()? };
     Ok(())
 }
-fn apply(devices: &IMMDeviceEnumerator, output: &Endpoint, input: &Endpoint) -> Result<()> {
-    let mut changes = Vec::new();
+fn current(devices: &IMMDeviceEnumerator, flow: EDataFlow, role: ERole) -> Result<String> {
+    endpoint_id(&unsafe { devices.GetDefaultAudioEndpoint(flow, role)? })
+}
+fn route_label(flow: EDataFlow, role: ERole) -> String {
+    let dir = if flow == eRender { "sortie" } else { "entrée" };
+    let usage = if role == eConsole {
+        "général"
+    } else if role == eMultimedia {
+        "multimédia"
+    } else {
+        "communications"
+    };
+    format!("{dir} / {usage}")
+}
+fn routes(
+    devices: &IMMDeviceEnumerator,
+    output: &Endpoint,
+    input: &Endpoint,
+) -> Result<Vec<transaction::Change<(EDataFlow, ERole)>>> {
+    let mut entries = Vec::new();
     for (flow, id) in [(eRender, &output.id), (eCapture, &input.id)] {
         for role in ROLES {
-            let dev = unsafe { devices.GetDefaultAudioEndpoint(flow, role)? };
-            let old = endpoint_id(&dev)?;
-            if old != *id {
-                changes.push((flow, role, old, id));
-            }
+            entries.push(transaction::Change {
+                key: (flow, role),
+                from: current(devices, flow, role)?,
+                to: id.clone(),
+            });
         }
     }
+    Ok(entries)
+}
+fn apply(devices: &IMMDeviceEnumerator, output: &Endpoint, input: &Endpoint) -> Result<()> {
+    let _lock = profile_lock(&path()?)?;
+    let changes: Vec<_> = routes(devices, output, input)?
+        .into_iter()
+        .filter(|c| c.from != c.to)
+        .collect();
     if changes.is_empty() {
         return Ok(());
     }
     let policy: WindowsPolicy = unsafe { CoCreateInstance(&POLICY_CLASS, None, CLSCTX_ALL)? };
-    let rollback = |end| {
-        let mut errors = 0;
-        for (_, role, old, _) in changes[..end].iter().rev() {
-            if set(&policy, old, *role).is_err() {
-                errors += 1
-            }
-        }
-        errors
-    };
-    for (i, (flow, role, _, id)) in changes.iter().enumerate() {
-        let outcome = set(&policy, id, *role).and_then(|_| {
-            let dev = unsafe { devices.GetDefaultAudioEndpoint(*flow, *role)? };
-            if endpoint_id(&dev)? == **id {
-                Ok(())
-            } else {
-                Err("Windows n’a pas confirmé le changement".into())
-            }
-        });
-        if let Err(error) = outcome {
-            let errors = rollback(i + 1);
-            return Err(format!(
-                "Changement interrompu : {error}. Échecs de restauration : {errors}."
-            )
-            .into());
-        }
-    }
-    Ok(())
+    transaction::apply(
+        &changes,
+        |(flow, role)| current(devices, flow, role),
+        |(_, role), id| set(&policy, id, role),
+        |(flow, role)| route_label(flow, role),
+    )
 }
 fn print_devices(label: &str, items: &[Endpoint]) {
     println!("{label} :");
@@ -214,7 +246,7 @@ fn run() -> Result<()> {
         unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_INPROC_SERVER)? };
     let outputs = endpoints(&devices, eRender)?;
     let inputs = endpoints(&devices, eCapture)?;
-    let mut data = profiles()?;
+    let data = profiles()?;
     let show = || {
         print_devices("Sorties", &outputs);
         print_devices("Entrées", &inputs);
@@ -225,6 +257,30 @@ fn run() -> Result<()> {
         let input = choose(&inputs, &profile.input)?;
         if write {
             apply(&devices, &output, &input)?;
+        } else {
+            for change in routes(&devices, &output, &input)? {
+                let (flow, role) = change.key;
+                let (items, target) = if flow == eRender {
+                    (&outputs, &output)
+                } else {
+                    (&inputs, &input)
+                };
+                let old = items
+                    .iter()
+                    .find(|item| item.id == change.from)
+                    .map_or("périphérique non listé", |item| item.name.as_str());
+                println!(
+                    "{} : {} -> {} ({})",
+                    route_label(flow, role),
+                    old,
+                    target.name,
+                    if change.from == change.to {
+                        "inchangé"
+                    } else {
+                        "à modifier"
+                    }
+                );
+            }
         }
         println!(
             "{} : sortie = {} ; entrée = {}",
@@ -251,8 +307,7 @@ fn run() -> Result<()> {
                     show();
                     let output = index(&outputs, &line("Numéro de sortie :")?)?;
                     let input = index(&inputs, &line("Numéro d’entrée :")?)?;
-                    data.insert(name, Profile { output, input });
-                    store(&data)?;
+                    insert_profile(&path()?, name, Profile { output, input })?;
                     println!("Profil enregistré. Les périphériques n’ont pas été modifiés.");
                 }
                 value => {
@@ -315,5 +370,55 @@ mod tests {
         assert!(!valid_name(""));
         assert!(!valid_name("One\nTwo"));
         assert!(valid_name("Écran"));
+    }
+
+    #[test]
+    fn concurrent_creations_do_not_overwrite_each_other() {
+        let dir = env::temp_dir().join(format!(
+            "audio-profiles-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join("profiles.json");
+        std::thread::scope(|scope| {
+            for name in ["Écran", "Casque"] {
+                let path = &path;
+                scope.spawn(move || {
+                    insert_profile(
+                        path,
+                        name.into(),
+                        Profile {
+                            output: "out".into(),
+                            input: "in".into(),
+                        },
+                    )
+                    .unwrap()
+                });
+            }
+        });
+        assert_eq!(profiles_at(&path).unwrap().len(), 2);
+        // Simulate an unavailable staging path; the committed JSON must survive.
+        let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
+        fs::create_dir(&tmp).unwrap();
+        assert!(
+            insert_profile(
+                &path,
+                "Autre".into(),
+                Profile {
+                    output: "one".into(),
+                    input: "two".into()
+                }
+            )
+            .is_err()
+        );
+        assert_eq!(profiles_at(&path).unwrap().len(), 2);
+        fs::remove_dir(&tmp).unwrap();
+        fs::remove_file(&path).unwrap();
+        fs::remove_file(path.with_extension("lock")).unwrap();
+        fs::remove_dir(&dir).unwrap();
     }
 }

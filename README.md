@@ -22,3 +22,7 @@ La lecture utilise l’API officielle Windows [MMDevice](https://learn.microsoft
 ## Validation GitHub
 
 Pour chaque pull request (PR), GitHub exécute les tests Rust et compile le projet sous Windows sans modifier les réglages audio de la machine.
+
+## Prévoir et vérifier les réglages
+
+`audio-profils preview NOM` affiche, sans les modifier, les six routes Windows : sortie et entrée pour général, multimédia et communications. Les noms sont affichés plutôt que les identifiants techniques. Un périphérique manquant ou une route illisible bloque l'appli avant modification. La commande `apply` vérifie les changements ; en cas d'échec elle relit chaque route restaurée et nomme celles dont la restauration n'a pas pu être confirmée. Les modifications de profils sont sérialisées entre plusieurs instances.
